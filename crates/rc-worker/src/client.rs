@@ -238,10 +238,27 @@ pub fn blob_missing(task_id: &str, missing: Vec<String>) -> TaskDone {
     }
 }
 
+/// Whether another session attempt is the right answer.
+///
+/// Only codes where the control plane has *decided* something about this
+/// worker are permanent: a bad or revoked token, a worker it will not talk to,
+/// a request it cannot parse. Everything else — including the transport-level
+/// codes hyper hands back (`Unknown`/`Cancelled` carrying "h2 protocol error",
+/// "peer closed connection without sending TLS close_notify", an unexpected
+/// EOF) — is a cut link, not a verdict. Listing the transient codes instead
+/// made a dropped TCP connection look like a rejection: `run` then bailed with
+/// "control plane refused this worker" and the process exited, so every network
+/// blip cost the session, the in-flight assignments and a systemd restart
+/// (2026-12-06, iMac worker: a redirector restart produced `status=1/FAILURE`
+/// and `restart counter is at 237` instead of a retry).
 pub fn is_transient(status: &Status) -> bool {
-    matches!(
+    !matches!(
         status.code(),
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted
+        tonic::Code::Unauthenticated
+            | tonic::Code::PermissionDenied
+            | tonic::Code::InvalidArgument
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::Unimplemented
     )
 }
 
@@ -269,6 +286,22 @@ mod tests {
         assert!(is_transient(&Status::unavailable("restarting")));
         assert!(!is_transient(&Status::unauthenticated("bad token")));
         assert!(!is_transient(&Status::invalid_argument("nope")));
+        assert!(!is_transient(&Status::permission_denied("revoked")));
+    }
+
+    #[test]
+    fn a_cut_connection_is_retried_not_treated_as_a_rejection() {
+        // What the worker actually receives when the link dies mid-session:
+        // tonic surfaces a hyper/io error as `Unknown`. Retrying is the only
+        // sane answer; bailing kills the process over a TCP reset.
+        let cut = Status::unknown(
+            "h2 protocol error: error reading a body from connection: peer closed \
+             connection without sending TLS close_notify",
+        );
+        assert!(is_transient(&cut));
+        assert!(is_transient(&Status::cancelled("connection closed")));
+        assert!(is_transient(&Status::internal("worker store hiccup")));
+        assert!(is_transient(&Status::resource_exhausted("busy")));
     }
 
     #[test]
