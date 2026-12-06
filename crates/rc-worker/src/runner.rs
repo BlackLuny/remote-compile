@@ -645,6 +645,20 @@ impl Runner {
         Ok(id)
     }
 
+    /// A cache volume dockerd has just created belongs to root, so the first
+    /// build that gets it cannot write its own cache. Fixing that is best
+    /// effort: an image without `chmod` still deserves its build attempt, and a
+    /// failure here must not turn into a failed task.
+    async fn fixup_volume_permissions(&self, image: &str, name: &str, mount: &str) {
+        if let Err(e) = self.sandbox.make_volume_writable(image, name, mount).await {
+            tracing::warn!(
+                volume = %name,
+                error = %e,
+                "new cache volume is not writable by the build user; the build may fail to write its cache"
+            );
+        }
+    }
+
     async fn run_build(
         &self,
         assignment: &TaskAssignment,
@@ -671,23 +685,31 @@ impl Runner {
             // is never reclaimed.
             let mut vol_labels = docker::Sandbox::base_labels();
             vol_labels.extend(labels.clone());
-            self.sandbox.ensure_volume(&name, vol_labels).await?;
+            if self.sandbox.ensure_volume(&name, vol_labels).await? {
+                self.fixup_volume_permissions(&image, &name, mount).await;
+            }
             volumes.push((name, mount.clone()));
         }
         if let Some(mount) = &cache.rustup_mount {
             // Worker-wide, unlabelled by project: a toolchain is the same bytes
             // whoever asked for it, and GC keys off project/worktree labels.
             let name = docker::rustup_volume();
-            self.sandbox
+            if self
+                .sandbox
                 .ensure_volume(&name, docker::Sandbox::base_labels())
-                .await?;
+                .await?
+            {
+                self.fixup_volume_permissions(&image, &name, mount).await;
+            }
             volumes.push((name, mount.clone()));
         }
         if let Some(mount) = &cache.registry_mount {
             let name = docker::registry_volume(&assignment.project_id);
             let mut vol_labels = docker::Sandbox::base_labels();
             vol_labels.insert(docker::LABEL_PROJECT.to_string(), assignment.project_id.clone());
-            self.sandbox.ensure_volume(&name, vol_labels).await?;
+            if self.sandbox.ensure_volume(&name, vol_labels).await? {
+                self.fixup_volume_permissions(&image, &name, mount).await;
+            }
             volumes.push((name, mount.clone()));
         }
 

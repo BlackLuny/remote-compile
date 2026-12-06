@@ -280,16 +280,110 @@ impl Sandbox {
         self.image_id_of(image).await.or_else(|_| Ok(image.to_string()))
     }
 
-    pub async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<()> {
-        self.docker
+    /// Ensure a named cache volume exists.
+    ///
+    /// Returns `true` when this call created it. dockerd hands a fresh volume
+    /// over as `root:root 0755`, so a volume it just made still has to be made
+    /// writable before a build can write its cache into it.
+    ///
+    /// Two tasks on the same fresh project/worktree can race here; the loser
+    /// gets `AlreadyExists`, which is the state it wanted anyway.
+    pub async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<bool> {
+        if self.docker.inspect_volume(name).await.is_ok() {
+            return Ok(false);
+        }
+        match self
+            .docker
             .create_volume(VolumeCreateRequest {
                 name: Some(name.to_string()),
                 labels: Some(labels),
                 ..Default::default()
             })
             .await
-            .with_context(|| format!("create volume {name}"))?;
-        Ok(())
+        {
+            Ok(_) => Ok(true),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 409, ..
+            }) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("create volume {name}")),
+        }
+    }
+
+    /// Make a cache volume writable by the build user.
+    ///
+    /// A named volume mounted on `/rc/cargo` (or `/rc/target`, `/rc/rustup`)
+    /// replaces the image's directory with the volume's own root, which dockerd
+    /// created as `root:root 0755` — the `chmod 0777` in `Dockerfile.rust-env`
+    /// never applies to it. The first build of a project then dies in cargo with
+    /// `failed to write cache, path: /rc/cargo/registry/... Permission denied`,
+    /// which the control plane can only classify as infra and retry elsewhere,
+    /// where the same thing happens again (2026-12-06, iMac worker: every new
+    /// project failed its first build).
+    ///
+    /// The build deliberately does not run as root, so one short-lived container
+    /// does: root, all capabilities dropped, no network, read-only root
+    /// filesystem, and nothing mounted but the volume in question.
+    pub async fn make_volume_writable(&self, image: &str, name: &str, path: &str) -> Result<()> {
+        let config = ContainerCreateBody {
+            image: Some(image.to_string()),
+            // Exec form, never a shell: `path` comes from the profile's cache
+            // mounts, and an argument list cannot be tricked into running
+            // something else inside a container that is deliberately root.
+            cmd: Some(vec![
+                "chmod".into(),
+                "0777".into(),
+                path.to_string(),
+            ]),
+            user: Some("0:0".to_string()),
+            working_dir: Some("/".to_string()),
+            host_config: Some(HostConfig {
+                binds: Some(vec![format!("{name}:{path}")]),
+                network_mode: Some("none".to_string()),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                readonly_rootfs: Some(true),
+                ..Default::default()
+            }),
+            labels: Some(Self::base_labels()),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_container(None::<CreateContainerOptions>, config)
+            .await
+            .context("create the volume permission fixup container")?;
+        let id = created.id;
+        let result = async {
+            self.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .context("start the volume permission fixup container")?;
+            let mut wait = self.docker.wait_container(&id, None::<WaitContainerOptions>);
+            let code = match wait.next().await {
+                Some(Ok(res)) => res.status_code as i32,
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code as i32,
+                Some(Err(e)) => return Err(e).context("wait for the volume permission fixup container"),
+                None => 0,
+            };
+            anyhow::ensure!(code == 0, "chmod 0777 {path} exited with {code}");
+            Ok(())
+        }
+        .await;
+        // The container pins the volume; never leak it, even on failure.
+        if let Err(e) = self
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            tracing::warn!(container = %id, error = %e, "failed to remove the volume fixup container");
+        }
+        result
     }
 
     /// Create the internal egress network if absent and return its gateway
